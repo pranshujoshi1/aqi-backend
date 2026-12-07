@@ -1,5 +1,7 @@
+import io
 import os
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 
 import joblib
@@ -13,39 +15,48 @@ from pymongo import MongoClient, DESCENDING
 # Password code mein nahi rakhte. Laptop pe .env file se, Render pe Environment Variables se aata hai.
 try:
     from dotenv import load_dotenv
-    load_dotenv()   # .env na ho (jaise Render pe) to kuch nahi hota, koi dikkat nahi
+    load_dotenv()   # .env na ho (jaise Render pe) to kuch nahi hota
 except ImportError:
     pass
 
 MONGO_URI = os.environ.get("MONGO_URI")
 if not MONGO_URI:
     raise SystemExit("MONGO_URI environment variable set nahi hai.")
-PRED_DEVICE = "esp32-01"                 # asli device ka naam (firmware mein bhi yahi hai)
-API_KEY = os.environ.get("API_KEY")      # ESP32 ye key bhejega, bina key ke /ingest band
 
-col = MongoClient(MONGO_URI)["aqi_db"]["readings"]
-col.create_index([("ts", DESCENDING)])
-col.create_index([("device", 1), ("ts", DESCENDING)])
+API_KEY = os.environ.get("API_KEY")          # ESP32 ye key bhejega, bina key ke /ingest band
+PRED_DEVICE = "esp32-01"                     # asli device ka naam (firmware mein bhi yahi hai)
+MODEL_CACHE_SECONDS = 600                    # naya model kitni der mein pick up ho
+
+db = MongoClient(MONGO_URI)["aqi_db"]
+readings = db["readings"]
+models_col = db["models"]        # pipeline.py model file yahan save karta hai
+runs_col = db["model_runs"]      # pipeline.py leaderboard yahan save karta hai
+readings.create_index([("ts", DESCENDING)])
+readings.create_index([("device", 1), ("ts", DESCENDING)])
 
 app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=["*"],
                    allow_methods=["*"], allow_headers=["*"])
 
-# ---------------- ML models (train.py ne banaye) ----------------
-def load_model(path):
-    try:
-        return joblib.load(path) if os.path.exists(path) else None
-    except Exception as e:   # version mismatch etc. pe server crash na ho
-        print(f"Model load nahi hua ({path}): {e}")
-        return None
+# ---------------- ML model: MongoDB se load, har 10 minute mein refresh ----------------
+_cache = {"at": 0.0, "forecast": None, "anomaly": None}
 
 
-FORECAST = load_model("models/forecast.joblib")
-ANOMALY = load_model("models/anomaly.joblib")
+def get_models():
+    if time.time() - _cache["at"] > MODEL_CACHE_SECONDS:
+        for name in ("forecast", "anomaly"):
+            doc = models_col.find_one({"name": name})
+            try:
+                _cache[name] = joblib.load(io.BytesIO(bytes(doc["blob"]))) if doc else None
+            except Exception as e:   # version mismatch pe server crash na ho
+                print(f"Model load nahi hua ({name}): {e}")
+                _cache[name] = None
+        _cache["at"] = time.time()
+    return _cache["forecast"], _cache["anomaly"]
 
 
 def make_features(x: pd.DataFrame) -> pd.DataFrame:
-    """train.py wale make_features jaisa hi hona chahiye, warna prediction galat aayegi."""
+    """pipeline.py ke features() jaisa hi hona chahiye, warna prediction galat aayegi."""
     f = pd.DataFrame(index=x.index)
     f["gas_now"] = x["gas_adc"]
     for lag in (1, 2, 3, 6, 12):
@@ -75,57 +86,68 @@ class Reading(BaseModel):
 
 @app.post("/ingest")
 def ingest(r: Reading, x_api_key: str = Header(default="")):
-    # Public URL hai, isliye koi bhi nakli data na daal sake (ML us data pe train hoga)
     if not API_KEY or not secrets.compare_digest(x_api_key.encode(), API_KEY.encode()):
         raise HTTPException(status_code=401, detail="Invalid API key")
     doc = r.model_dump()
     doc["ts"] = datetime.now(timezone.utc)
-    col.insert_one(doc)
+    readings.insert_one(doc)
     return {"ok": True}
 
 
 @app.get("/latest")
 def latest():
-    d = col.find_one(sort=[("ts", DESCENDING)], projection={"_id": 0})
+    d = readings.find_one(sort=[("ts", DESCENDING)], projection={"_id": 0})
     return d or {}
 
 
 @app.get("/history")
 def history(limit: int = 200):
-    docs = list(col.find({}, {"_id": 0}).sort("ts", DESCENDING).limit(limit))
+    docs = list(readings.find({}, {"_id": 0}).sort("ts", DESCENDING).limit(limit))
     return docs[::-1]
+
+
+@app.get("/models")
+def models_info():
+    """Dashboard ke liye: active model ka naam aur dono algorithms ka comparison table."""
+    doc = runs_col.find_one(sort=[("trained_at", DESCENDING)], projection={"_id": 0})
+    return doc or {}
 
 
 @app.get("/predict")
 def predict():
-    if FORECAST is None or ANOMALY is None:
-        return {"ready": False, "reason": "ML model abhi train nahi hua. Kuch hafte ka asli data jama hone ke baad ban jayega."}
+    forecast_m, anomaly_m = get_models()
+    if forecast_m is None or anomaly_m is None:
+        return {"ready": False, "reason": "ML model abhi train nahi hua. Data jama ho raha hai."}
 
-    docs = list(col.find({"device": PRED_DEVICE, "dht_ok": True}, {"_id": 0})
+    docs = list(readings.find({"device": PRED_DEVICE, "dht_ok": True}, {"_id": 0})
                 .sort("ts", DESCENDING).limit(1500))
     if len(docs) < 20:
         return {"ready": False, "reason": f"Device '{PRED_DEVICE}' ka data kam hai."}
 
     df = pd.DataFrame(docs[::-1])
-    df["ts"] = pd.to_datetime(df["ts"])
-    d = (df.set_index("ts")[["temp", "hum", "gas_adc"]]
-           .resample(FORECAST["step"]).mean()
+    df["ts"] = pd.to_datetime(df["ts"], utc=True).dt.tz_localize(None)
+    d = (df.set_index("ts")[["temp", "hum", "gas_adc"]].sort_index()
+           .resample(forecast_m["step"]).mean()
            .interpolate(limit=3).dropna())
 
     X = make_features(d).dropna()
     if X.empty:
         return {"ready": False, "reason": "Pichle 1 ghante ka data poora nahi hai."}
 
-    row = X.iloc[[-1]][FORECAST["features"]]
-    forecast_gas = float(FORECAST["model"].predict(row)[0])
+    # Agar koi ML model naive se behtar nahi nikla, to prediction "abhi jaisa hi" rahega
+    if forecast_m["model"] is None:
+        forecast_gas = float(X.iloc[-1]["gas_now"])
+    else:
+        row = X.iloc[[-1]][forecast_m["features"]]
+        forecast_gas = float(forecast_m["model"].predict(row)[0])
 
     a = pd.DataFrame({
         "gas_adc": d["gas_adc"], "temp": d["temp"], "hum": d["hum"],
         "gas_diff": d["gas_adc"].diff(),
     }).dropna()
-    arow = a.iloc[[-1]][ANOMALY["features"]]
-    is_anomaly = bool(ANOMALY["model"].predict(arow)[0] == -1)
-    score = float(ANOMALY["model"].decision_function(arow)[0])
+    arow = a.iloc[[-1]][anomaly_m["features"]]
+    is_anomaly = bool(anomaly_m["model"].predict(arow)[0] == -1)
+    score = float(anomaly_m["model"].decision_function(arow)[0])
 
     as_of = X.index[-1].to_pydatetime()
     now = datetime.now(timezone.utc).replace(tzinfo=None)
