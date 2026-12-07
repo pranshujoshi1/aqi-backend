@@ -1,12 +1,13 @@
 import os
+import secrets
 from datetime import datetime, timedelta, timezone
 
 import joblib
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pymongo import MongoClient, DESCENDING
 
 # Password code mein nahi rakhte. Laptop pe .env file se, Render pe Environment Variables se aata hai.
@@ -19,7 +20,8 @@ except ImportError:
 MONGO_URI = os.environ.get("MONGO_URI")
 if not MONGO_URI:
     raise SystemExit("MONGO_URI environment variable set nahi hai.")
-PRED_DEVICE = "synthetic"   # asli data aane par "esp32-01" kar dena
+PRED_DEVICE = "esp32-01"                 # asli device ka naam (firmware mein bhi yahi hai)
+API_KEY = os.environ.get("API_KEY")      # ESP32 ye key bhejega, bina key ke /ingest band
 
 col = MongoClient(MONGO_URI)["aqi_db"]["readings"]
 col.create_index([("ts", DESCENDING)])
@@ -30,8 +32,6 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"],
                    allow_methods=["*"], allow_headers=["*"])
 
 # ---------------- ML models (train.py ne banaye) ----------------
-
-
 def load_model(path):
     try:
         return joblib.load(path) if os.path.exists(path) else None
@@ -66,15 +66,18 @@ def root():
 
 
 class Reading(BaseModel):
-    device: str
-    temp: float
-    hum: float
-    gas_adc: int
+    device: str = Field(min_length=1, max_length=40)
+    temp: float = Field(ge=-40, le=85)
+    hum: float = Field(ge=0, le=100)
+    gas_adc: int = Field(ge=0, le=4095)
     dht_ok: bool = True
 
 
 @app.post("/ingest")
-def ingest(r: Reading):
+def ingest(r: Reading, x_api_key: str = Header(default="")):
+    # Public URL hai, isliye koi bhi nakli data na daal sake (ML us data pe train hoga)
+    if not API_KEY or not secrets.compare_digest(x_api_key.encode(), API_KEY.encode()):
+        raise HTTPException(status_code=401, detail="Invalid API key")
     doc = r.model_dump()
     doc["ts"] = datetime.now(timezone.utc)
     col.insert_one(doc)
@@ -96,7 +99,7 @@ def history(limit: int = 200):
 @app.get("/predict")
 def predict():
     if FORECAST is None or ANOMALY is None:
-        return {"ready": False, "reason": "Model files nahi mili. Pehle python train.py chalao."}
+        return {"ready": False, "reason": "ML model abhi train nahi hua. Kuch hafte ka asli data jama hone ke baad ban jayega."}
 
     docs = list(col.find({"device": PRED_DEVICE, "dht_ok": True}, {"_id": 0})
                 .sort("ts", DESCENDING).limit(1500))
