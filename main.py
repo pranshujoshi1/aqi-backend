@@ -71,7 +71,7 @@ def make_features(x: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------- API ----------------
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def root():
     return {"status": "ok", "service": "aqi-backend"}
 
